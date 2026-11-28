@@ -1,21 +1,17 @@
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import test, { type TestContext } from 'node:test';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
 
 import { HttpBackendGateway } from '../../src/adapters/backend-http/index.js';
 import { loadRuntimeConfig, RuntimeConfigurationError } from '../../src/config/index.js';
 import { commandIdSchema, feedingIdSchema, scheduleIdSchema } from '../../src/domain/index.js';
+import {
+  androidHeaders, androidToken, backendSkipReason, backendUrl, createBackend,
+  deviceId, devicePath, deviceToken, fetchFromBackend,
+  type BackendApp, type BackendExchange, type BackendRequest,
+} from '../support/backend.js';
 
-const backendDirectory = new URL('../../../backend/', import.meta.url);
-const backendRequire = createRequire(new URL('package.json', backendDirectory));
-const backendUrl = 'https://backend.example.test';
-const deviceId = 'd6d174f4-e79f-49d1-9476-78bc99483752';
 const otherDeviceId = '76b0bed8-f162-486f-94b2-c5f2d1d97d4f';
-const devicePath = `/api/v1/devices/${deviceId}`;
-const deviceToken = `dvc_${Buffer.alloc(32, 1).toString('base64url')}`;
-const androidToken = `usr_${Buffer.alloc(32, 2).toString('base64url')}`;
 const reportedAt = '2026-11-21T06:00:00.125Z';
 const environment = {
   NODE_ENV: 'test', BACKEND_URL: backendUrl, DEVICE_ID: deviceId,
@@ -35,7 +31,6 @@ test('six Khadas operations match the real backend routes and credential boundar
   skip: backendSkipReason(), timeout: 30_000,
 }, async (t) => {
   const { app, db } = await createBackend(t);
-  const androidHeaders = { authorization: `Bearer ${androidToken}`, 'content-type': 'application/json' };
   const schedule = {
     time_local: '08:30:00', days_of_week: ['mon', 'fri'], timezone: 'Asia/Yekaterinburg',
     portion_grams: 40, active: true,
@@ -57,27 +52,12 @@ test('six Khadas operations match the real backend routes and credential boundar
   const savedCommand = createdCommand.json<{ feeding_id: string; created_at: string }>();
   const feedingId = feedingIdSchema.parse(savedCommand.feeding_id);
 
-  const wire: Array<BackendRequest & { statusCode: number }> = [];
+  const wire: BackendExchange[] = [];
   const config = loadRuntimeConfig({ ...environment, DEVICE_ID: deviceId.toUpperCase() });
   const gateway = new HttpBackendGateway({
     ...config, backoffInitialMs: config.backoff.initialMs, backoffMaxMs: config.backoff.maxMs,
     maxAttempts: 1,
-    async fetchImplementation(input, init) {
-      const url = new URL(String(input));
-      const request = {
-        method: init?.method ?? 'GET',
-        url: `${url.pathname}${url.search}`,
-        headers: Object.fromEntries(new Headers(init?.headers)),
-        payload: typeof init?.body === 'string' ? init.body : undefined,
-      };
-      const reply = await app.inject(request);
-      wire.push({ ...request, statusCode: reply.statusCode });
-      const headers = new Headers();
-      for (const [name, value] of Object.entries(reply.headers)) {
-        if (value !== undefined) headers.set(name, String(value));
-      }
-      return new Response(reply.payload, { status: reply.statusCode, headers });
-    },
+    fetchImplementation: fetchFromBackend(app, (exchange) => wire.push(exchange)),
   });
   t.after(() => gateway.close());
 
@@ -175,94 +155,6 @@ test('six Khadas operations match the real backend routes and credential boundar
   const { rows } = await db.query<{ count: number }>('SELECT count(*)::int AS count FROM feedings WHERE device_id = $1', [deviceId]);
   assert.deepEqual(rows, [{ count: 2 }]);
 });
-
-interface BackendRequest {
-  method: string;
-  url: string;
-  headers: Record<string, string>;
-  payload?: string | undefined;
-}
-
-interface BackendApp {
-  inject(request: BackendRequest): Promise<{
-    statusCode: number;
-    headers: Record<string, string | string[] | number | undefined>;
-    payload: string;
-    json<T>(): T;
-  }>;
-  close(): Promise<void>;
-}
-
-interface Database {
-  query<T = unknown>(sql: string, values?: unknown[]): Promise<{ rows: T[] }>;
-  exec(sql: string): Promise<unknown>;
-  close(): Promise<void>;
-}
-
-function backendSkipReason(): false | string {
-  if (!existsSync(new URL('src/app.ts', backendDirectory))) return 'The backend workspace is not present';
-  try {
-    backendRequire.resolve('fastify');
-    backendRequire.resolve('@electric-sql/pglite');
-    return false;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND') throw error;
-    return 'Install backend dev dependencies to run the wire contract';
-  }
-}
-
-async function createBackend(t: TestContext): Promise<{ app: BackendApp; db: Database }> {
-  // Load the sibling workspace only for this test, without adding it to the Linux build.
-  const load = (module: string) => import(new URL(`src/${module}.ts`, backendDirectory).href);
-  const [
-    { buildApp }, { runMigrations }, { createDeviceRepository }, { createScheduleRepository },
-    { createCommandRepository }, { createFeedingRepository },
-    { createDeviceAuthenticator }, { createDeviceAuthenticationRepository },
-    { createUserAuthenticator }, { createUserAuthenticationRepository },
-  ] = await Promise.all([
-    load('app'), load('db/migrations'), load('devices/device.repository'), load('schedules/schedule.repository'),
-    load('commands/command.repository'), load('feedings/feeding.repository'),
-    load('authentication/device-authentication.service'), load('authentication/device-authentication.repository'),
-    load('authentication/user-authentication.service'), load('authentication/user-authentication.repository'),
-  ]);
-  const { PGlite } = backendRequire('@electric-sql/pglite') as { PGlite: new () => Database };
-  const db = new PGlite();
-  let app: BackendApp | undefined;
-  t.after(async () => {
-    try { await app?.close(); } finally { await db.close(); }
-  });
-  await runMigrations({
-    async query(sql: string, values?: unknown[]) {
-      if (values || sql.trimStart().startsWith('SELECT')) return db.query(sql, values);
-      await db.exec(sql);
-      return { rows: [] };
-    },
-  });
-  const connection = { query: db.query.bind(db), release() {} };
-  const pool = { ...connection, async connect() { return connection; } };
-  const userId = randomUUID();
-  const hash = (token: string) => createHash('sha256').update(token).digest('hex');
-  await db.query('INSERT INTO devices(device_id, name) VALUES ($1, $2)', [deviceId, 'Contract feeder']);
-  await db.query('INSERT INTO users(user_id) VALUES ($1)', [userId]);
-  await db.query('INSERT INTO user_devices(user_device_id, user_id, device_id, role) VALUES ($1, $2, $3, $4)',
-    [randomUUID(), userId, deviceId, 'owner']);
-  await db.query(`INSERT INTO device_credentials(credential_id, device_id, token_hash, token_hint)
-    VALUES ($1, $2, decode($3, 'hex'), left($3, 12))`, [randomUUID(), deviceId, hash(deviceToken)]);
-  await db.query(`INSERT INTO user_credentials(credential_id, user_id, token_hash, token_hint)
-    VALUES ($1, $2, decode($3, 'hex'), left($3, 12))`, [randomUUID(), userId, hash(androidToken)]);
-
-  const backend: BackendApp = await buildApp({
-    checkDatabase: async () => undefined,
-    commandRepository: createCommandRepository(pool),
-    deviceRepository: createDeviceRepository(pool),
-    feedingRepository: createFeedingRepository(pool),
-    scheduleRepository: createScheduleRepository(pool),
-    deviceAuthenticator: createDeviceAuthenticator(createDeviceAuthenticationRepository(pool)),
-    userAuthenticator: createUserAuthenticator(createUserAuthenticationRepository(pool)),
-  });
-  app = backend;
-  return { app, db };
-}
 
 async function assertBackendError(app: BackendApp, request: BackendRequest, status: 400 | 401 | 403, code: string): Promise<void> {
   const response = await app.inject(request);
