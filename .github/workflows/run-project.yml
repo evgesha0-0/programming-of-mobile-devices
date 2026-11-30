@@ -1,0 +1,183 @@
+name: Run project from selected branch
+run-name: "Run ${{ inputs.source_branch }} — @${{ github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: "Ветка с кодом и compose.yaml (например, dev)"
+        required: true
+        default: dev
+        type: string
+      run_simulator:
+        description: "Запустить Linux-симулятор и проверить heartbeat"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: run-project-${{ inputs.source_branch }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    name: Resolve selected branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Check out selected source branch
+        uses: actions/checkout@v7
+        with:
+          ref: refs/heads/${{ inputs.source_branch }}
+          persist-credentials: false
+      - name: Verify deployment files and record exact commit
+        id: source
+        shell: bash
+        env:
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+        run: |
+          set -euo pipefail
+          for path in compose.yaml backend/Dockerfile linux/Dockerfile backend/package-lock.json linux/package-lock.json android/gradlew; do
+            if [[ ! -f "$path" ]]; then
+              echo "::error::Selected branch is missing $path. Select a branch containing the application and Docker configuration (for example dev)."
+              exit 1
+            fi
+          done
+          sha=$(git rev-parse HEAD)
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf '### Selected source\n\nBranch: `%s`\n\nCommit: `%s`\n' "$SOURCE_BRANCH" "$sha" >> "$GITHUB_STEP_SUMMARY"
+
+  services:
+    name: Backend and Linux tests
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            linux/package-lock.json
+      # Both workspaces are required for Linux tests against the real backend routes.
+      - run: npm ci --prefix backend
+      - run: npm ci --prefix linux
+      - name: Check backend
+        working-directory: backend
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
+      - name: Check Linux
+        working-directory: linux
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
+
+  android:
+    name: Android tests, lint and APKs
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - name: Install Android SDK packages
+        # Run recent SDK tools with Java 21, then use JDK 17 for this project.
+        run: |
+          JAVA_HOME="$JAVA_HOME_21_X64" "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;34.0.0" "platform-tools"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Test, lint and build Android
+        working-directory: android
+        run: bash ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon
+      - name: Save reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-reports
+          path: android/app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Save APKs
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-apks
+          path: android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  docker:
+    name: Build and run Docker on GitHub
+    needs: [source, services, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      # Temporary database on a disposable GitHub runner, never the local database.
+      DB_PASSWORD: temporary-github-runner-password
+      BACKEND_PORT: "3000"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - name: Validate Compose and build images
+        run: |
+          docker compose --profile simulator config --quiet
+          docker compose --profile simulator build
+      - name: Start PostgreSQL, migrations and backend
+        run: docker compose up -d --wait --wait-timeout 120 backend
+      - name: Check API and repeated migrations
+        run: |
+          curl --fail --silent http://127.0.0.1:3000/ready | jq -e '.status == "ready"'
+          docker compose run --rm migrate
+      - name: Provision device and check simulator heartbeat
+        if: inputs.run_simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          device=$(docker compose exec -T backend node dist/provisioning/device-provisioning.cli.js provision --name 'GitHub simulator')
+          DEVICE_ID=$(jq -er '.device_id' <<< "$device")
+          DEVICE_TOKEN=$(jq -er '.device_token' <<< "$device")
+          export DEVICE_ID DEVICE_TOKEN
+          echo "::add-mask::$DEVICE_TOKEN"
+          owner=$(docker compose exec -T backend node dist/provisioning/user-provisioning.cli.js provision-owner --device-id "$DEVICE_ID")
+          user_token=$(jq -er '.user_token' <<< "$owner")
+          echo "::add-mask::$user_token"
+
+          docker compose --profile simulator up -d --wait --wait-timeout 60 simulator
+          for attempt in {1..30}; do
+            if curl --fail --silent -H "Authorization: Bearer $user_token" \
+              "http://127.0.0.1:3000/api/v1/devices/$DEVICE_ID/state" | jq -e '.status == "online"'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'Simulator did not report an online state in time.' >&2
+          exit 1
+      - name: Record result
+        run: |
+          printf '### Docker check passed\n\nBackend and PostgreSQL started successfully.\n\nContainers run temporarily on GitHub; no permanent server or public URL is created.\n' >> "$GITHUB_STEP_SUMMARY"
+      - name: Show container logs on failure
+        if: failure()
+        run: docker compose --profile simulator logs --no-color --tail 100
+      - name: Remove temporary containers and data
+        if: always()
+        run: docker compose --profile simulator down --volumes --remove-orphans
