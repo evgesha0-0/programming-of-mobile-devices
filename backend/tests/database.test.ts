@@ -8,6 +8,7 @@ import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 
 import { createCommandRepository, type CommandDatabase } from '../src/commands/command.repository.js';
+import { MAX_MANUAL_COMMAND_TTL_MS } from '../src/commands/command.types.js';
 import { createDeviceAuthenticationRepository } from '../src/authentication/device-authentication.repository.js';
 import { createUserAuthenticationRepository } from '../src/authentication/user-authentication.repository.js';
 import { loadMigrations, runMigrations, type Migration, type MigrationConnection } from '../src/db/migrations.js';
@@ -587,6 +588,49 @@ test('schedule repository changes rows and device revision in one transaction', 
   assert.equal(await repository.sync(randomUUID()), null);
 });
 
+test('manual command repository enforces expiry boundaries and maximum lifetime', async (t) => {
+  const db = new PGlite(); t.after(() => db.close()); await runMigrations(client(db));
+  const deviceId = await device(db);
+  const repository = createCommandRepository(transactionalDatabase(db));
+  const createdAt = new Date('2090-01-01T00:00:00Z');
+  assert.equal(MAX_MANUAL_COMMAND_TTL_MS, 15 * 60_000);
+
+  assert.equal((await repository.create({
+    commandId: randomUUID(),
+    feedingId: randomUUID(),
+    deviceId,
+    portionGrams: 40,
+    createdAt,
+    expiresAt: new Date(createdAt.getTime() + 1),
+  })).kind, 'created');
+  assert.equal((await repository.create({
+    commandId: randomUUID(),
+    feedingId: randomUUID(),
+    deviceId,
+    portionGrams: 40,
+    createdAt,
+    expiresAt: new Date(createdAt.getTime() + MAX_MANUAL_COMMAND_TTL_MS),
+  })).kind, 'created');
+  for (const expiresAt of [
+    createdAt,
+    new Date(createdAt.getTime() + MAX_MANUAL_COMMAND_TTL_MS + 1),
+  ]) {
+    const commandId = randomUUID();
+    assert.equal((await repository.create({
+      commandId,
+      feedingId: randomUUID(),
+      deviceId,
+      portionGrams: 40,
+      createdAt,
+      expiresAt,
+    })).kind, 'invalid_expiry');
+    assert.equal((await db.query(
+      'SELECT command_id FROM feeding_commands WHERE command_id = $1',
+      [commandId],
+    )).rows.length, 0);
+  }
+});
+
 test('manual command repository creates command and feeding atomically with idempotency', async (t) => {
   const db = new PGlite(); t.after(() => db.close()); await runMigrations(client(db));
   const deviceId = await device(db);
@@ -623,6 +667,10 @@ test('manual command repository creates command and feeding atomically with idem
   assert.equal((await repository.create({ ...values, deviceId: otherDeviceId })).kind, 'conflict');
   assert.equal((await repository.create({
     ...values,
+    expiresAt: new Date(values.expiresAt.getTime() + 1),
+  })).kind, 'conflict');
+  assert.equal((await repository.create({
+    ...values,
     commandId: randomUUID(),
     feedingId: randomUUID(),
     createdAt: values.expiresAt,
@@ -655,7 +703,7 @@ test('manual command repository creates command and feeding atomically with idem
     deviceId: queueDeviceId,
     portionGrams: 35,
     createdAt: new Date('2090-01-01T00:00:00Z'),
-    expiresAt: new Date('2099-01-01T00:05:00Z'),
+    expiresAt: new Date('2090-01-01T00:05:00Z'),
   });
   await repository.create({
     commandId: secondPendingCommandId,
@@ -663,7 +711,7 @@ test('manual command repository creates command and feeding atomically with idem
     deviceId: queueDeviceId,
     portionGrams: 45,
     createdAt: new Date('2090-01-01T00:00:01Z'),
-    expiresAt: new Date('2099-01-01T00:05:00Z'),
+    expiresAt: new Date('2090-01-01T00:05:00Z'),
   });
   await repository.create({
     commandId: otherDeviceCommandId,
@@ -726,7 +774,7 @@ test('manual command repository creates command and feeding atomically with idem
     deviceId: ackDeviceId,
     portionGrams: 40,
     createdAt: new Date('2090-01-01T00:00:00Z'),
-    expiresAt: new Date('2099-01-01T00:05:00Z'),
+    expiresAt: new Date('2090-01-01T00:05:00Z'),
   });
   const acknowledgment = {
     commandId: ackCommandId,
@@ -776,7 +824,7 @@ test('manual command repository creates command and feeding atomically with idem
     deviceId: ackDeviceId,
     portionGrams: 25,
     createdAt: new Date('2090-02-01T00:00:00Z'),
-    expiresAt: new Date('2099-02-01T00:05:00Z'),
+    expiresAt: new Date('2090-02-01T00:05:00Z'),
   });
   assert.equal((await repository.acknowledge({
     commandId: invalidStartedCommandId,
@@ -784,6 +832,18 @@ test('manual command repository creates command and feeding atomically with idem
     deviceId: ackDeviceId,
     startedAt: new Date('2090-01-31T23:59:59Z'),
   })).kind, 'invalid_started_at');
+  assert.equal((await repository.acknowledge({
+    commandId: invalidStartedCommandId,
+    feedingId: invalidStartedFeedingId,
+    deviceId: ackDeviceId,
+    startedAt: new Date('2090-02-01T00:05:00Z'),
+  })).kind, 'invalid_started_at');
+  assert.equal((await repository.acknowledge({
+    commandId: invalidStartedCommandId,
+    feedingId: invalidStartedFeedingId,
+    deviceId: ackDeviceId,
+    startedAt: new Date('2090-02-01T00:04:59.999Z'),
+  })).kind, 'acknowledged');
 
   const expiredAckCommandId = randomUUID();
   const expiredAckFeedingId = randomUUID();
@@ -810,6 +870,16 @@ test('manual command repository creates command and feeding atomically with idem
   );
   assert.equal(expiredAckRows.rows[0]?.command_status, 'expired');
   assert.equal(expiredAckRows.rows[0]?.feeding_status, 'expired');
+  const repeatedExpired = await repository.create({
+    commandId: expiredAckCommandId,
+    feedingId: randomUUID(),
+    deviceId: ackDeviceId,
+    portionGrams: 20,
+    createdAt: new Date('2090-01-01T00:00:00Z'),
+    expiresAt: new Date('2000-02-01T00:05:00Z'),
+  });
+  assert.equal(repeatedExpired.kind, 'repeated');
+  assert.equal(repeatedExpired.kind === 'repeated' && repeatedExpired.command.status, 'expired');
   assert.equal((await repository.acknowledge({
     ...acknowledgment,
     commandId: randomUUID(),
@@ -824,7 +894,7 @@ test('manual command repository creates command and feeding atomically with idem
     actualGrams: 39.5,
     status: 'completed' as const,
     startedAt: acknowledgment.startedAt,
-    finishedAt: new Date('2090-01-01T00:00:20Z'),
+    finishedAt: new Date('2090-01-01T00:05:30Z'),
     errorCode: null,
     errorMessage: null,
   };
@@ -873,7 +943,7 @@ test('manual command repository creates command and feeding atomically with idem
     deviceId: ackDeviceId,
     portionGrams: 25,
     createdAt: new Date('2090-03-01T00:00:00Z'),
-    expiresAt: new Date('2099-03-01T00:05:00Z'),
+    expiresAt: new Date('2090-03-01T00:05:00Z'),
   });
   await repository.acknowledge({
     commandId: failedCommandId,
@@ -931,6 +1001,101 @@ test('manual command repository creates command and feeding atomically with idem
     startedAt: new Date('2090-02-01T00:00:00Z'),
     finishedAt: new Date('2090-02-01T00:00:10Z'),
   })).kind, 'conflict');
+});
+
+test('feeding reads expire only pending manual commands', async (t) => {
+  const db = new PGlite(); t.after(() => db.close()); await runMigrations(client(db));
+  const detailsDeviceId = await device(db);
+  const historyDeviceId = await device(db);
+  const commandRepository = createCommandRepository(transactionalDatabase(db));
+  const feedingRepository = createFeedingRepository(transactionalDatabase(db));
+  const detailsCommandId = randomUUID();
+  const detailsFeedingId = randomUUID();
+  const runningCommandId = randomUUID();
+  const runningFeedingId = randomUUID();
+  const historyCommandId = randomUUID();
+  const historyFeedingId = randomUUID();
+
+  for (const values of [
+    {
+      commandId: detailsCommandId,
+      feedingId: detailsFeedingId,
+      deviceId: detailsDeviceId,
+      portionGrams: 30,
+    },
+    {
+      commandId: runningCommandId,
+      feedingId: runningFeedingId,
+      deviceId: detailsDeviceId,
+      portionGrams: 35,
+    },
+    {
+      commandId: historyCommandId,
+      feedingId: historyFeedingId,
+      deviceId: historyDeviceId,
+      portionGrams: 40,
+    },
+  ]) {
+    assert.equal((await commandRepository.create({
+      ...values,
+      createdAt: new Date('2000-04-01T00:00:00Z'),
+      expiresAt: new Date('2000-04-01T00:05:00Z'),
+    })).kind, 'created');
+  }
+
+  const startedAt = new Date('2000-04-01T00:01:00Z');
+  await db.query(
+    "UPDATE feeding_commands SET status = 'running', started_at = $2 WHERE command_id = $1",
+    [runningCommandId, startedAt],
+  );
+  await db.query(
+    "UPDATE feedings SET status = 'running', started_at = $2 WHERE feeding_id = $1",
+    [runningFeedingId, startedAt],
+  );
+
+  const details = await feedingRepository.find(detailsDeviceId, detailsFeedingId);
+  assert.equal(details?.status, 'expired');
+  assert.ok(details?.finishedAt);
+  const running = await feedingRepository.find(detailsDeviceId, runningFeedingId);
+  assert.equal(running?.status, 'running');
+  assert.equal(running?.finishedAt, null);
+
+  const history = await feedingRepository.list(historyDeviceId, 10, null);
+  assert.equal(history?.items[0]?.feedingId, historyFeedingId);
+  assert.equal(history?.items[0]?.status, 'expired');
+  assert.ok(history?.items[0]?.finishedAt);
+
+  const statuses = await db.query<{
+    command_id: string;
+    command_status: string;
+    feeding_status: string;
+  }>(
+    `SELECT
+       c.command_id,
+       c.status AS command_status,
+       f.status AS feeding_status
+     FROM feeding_commands AS c
+     JOIN feedings AS f ON f.feeding_id = c.feeding_id
+     WHERE c.command_id IN ($1, $2, $3)`,
+    [detailsCommandId, runningCommandId, historyCommandId],
+  );
+  const byCommandId = new Map(statuses.rows.map((row) => [row.command_id, row]));
+  assert.deepEqual(
+    [
+      byCommandId.get(detailsCommandId)?.command_status,
+      byCommandId.get(detailsCommandId)?.feeding_status,
+      byCommandId.get(historyCommandId)?.command_status,
+      byCommandId.get(historyCommandId)?.feeding_status,
+    ],
+    ['expired', 'expired', 'expired', 'expired'],
+  );
+  assert.deepEqual(
+    [
+      byCommandId.get(runningCommandId)?.command_status,
+      byCommandId.get(runningCommandId)?.feeding_status,
+    ],
+    ['running', 'running'],
+  );
 });
 
 test('scheduled feeding repository accepts offline events idempotently', async (t) => {

@@ -151,7 +151,9 @@ const eventBodySchema = {
       properties: {
         ...eventBaseProperties,
         actual_grams: {
-          type: 'number',
+          // Reject null without letting Ajv coerce it to zero in this branch.
+          type: ['number', 'null'],
+          not: { const: null },
           minimum: 0,
           maximum: 999_999.99,
           multipleOf: 0.01,

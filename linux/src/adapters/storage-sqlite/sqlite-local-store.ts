@@ -20,6 +20,7 @@ import {
   scheduleIdSchema,
   timezoneSchema,
   utcDateTimeSchema,
+  type CommandId,
   type FeedingId,
   type UtcDateTime,
 } from '../../domain/index.js';
@@ -27,6 +28,7 @@ import {
   FeedingIntentConflictError,
   FeedingStateConflictError,
   HeartbeatPayloadConflictError,
+  ManualCommandConflictError,
   NonMonotonicHeartbeatError,
   OutboxConflictError,
   ScheduleOccurrenceConflictError,
@@ -38,6 +40,10 @@ import {
   type LocalSchedule,
   type LocalScheduleSnapshot,
   type LocalStore,
+  type ManualCommand,
+  type ManualCommandAckIntent,
+  type ManualCommandWork,
+  type ManualFeedingAttempt,
   type NewOutboxMessage,
   type OutboxKind,
   type OutboxMessage,
@@ -211,6 +217,173 @@ export class SqliteLocalStore implements LocalStore {
     return sqliteIntegerToNumber(result.changes, 'changed row count') === 1;
   }
 
+  getManualCommand(commandId: CommandId): ManualCommand | null {
+    this.assertOpen();
+    const validatedCommandId = commandIdSchema.parse(commandId);
+    const row = this.database.prepare(`
+      SELECT command_id, feeding_id, created_at, expires_at,
+             json_extract(payload_json, '$.portion_grams') AS portion_grams
+      FROM commands
+      WHERE command_id = ?
+    `).get(validatedCommandId);
+    return row ? readManualCommand(row) : null;
+  }
+
+  getNextManualCommand(serverNow: UtcDateTime): ManualCommand | null {
+    this.assertOpen();
+    const row = this.database.prepare(`
+      SELECT command_id, feeding_id, created_at, expires_at,
+             json_extract(payload_json, '$.portion_grams') AS portion_grams
+      FROM commands
+      WHERE phase = 'received' AND julianday(expires_at) > julianday(?)
+      ORDER BY julianday(created_at), command_id
+      LIMIT 1
+    `).get(utcDateTimeSchema.parse(serverNow));
+    return row ? readManualCommand(row) : null;
+  }
+
+  getNextManualCommandWork(serverNow: UtcDateTime | null): ManualCommandWork | null {
+    this.assertOpen();
+    const row = this.database.prepare(`
+      SELECT command_id, feeding_id, phase
+      FROM commands
+      WHERE phase = 'ack_intent'
+        OR (phase IN ('received', 'acked') AND julianday(expires_at) > julianday(?))
+      ORDER BY CASE phase WHEN 'acked' THEN 0 WHEN 'ack_intent' THEN 1 ELSE 2 END,
+               julianday(created_at), command_id
+      LIMIT 1
+    `).get(serverNow === null ? null : utcDateTimeSchema.parse(serverNow));
+    if (!row) return null;
+    const phase = readString(row, 'phase');
+    if (phase !== 'received' && phase !== 'ack_intent' && phase !== 'acked') {
+      throw new Error(`Invalid manual command work phase: ${phase}`);
+    }
+    return {
+      commandId: commandIdSchema.parse(readString(row, 'command_id')),
+      feedingId: feedingIdSchema.parse(readString(row, 'feeding_id')),
+      phase,
+    };
+  }
+
+  recordManualCommand(command: ManualCommand): boolean {
+    this.assertOpen();
+    const commandId = commandIdSchema.parse(command.commandId);
+    const feedingId = feedingIdSchema.parse(command.feedingId);
+    const portionGrams = portionGramsSchema.parse(command.portionGrams);
+    const createdAt = utcDateTimeSchema.parse(command.createdAt);
+    const expiresAt = utcDateTimeSchema.parse(command.expiresAt);
+    if (Date.parse(expiresAt) <= Date.parse(createdAt)) {
+      throw new TypeError('Command expiration must be later than creation time');
+    }
+    const payload = JSON.stringify({
+      command_id: commandId,
+      feeding_id: feedingId,
+      portion_grams: portionGrams,
+      created_at: createdAt,
+      expires_at: expiresAt,
+    });
+    const fingerprint = createHash('sha256').update(payload).digest('hex');
+
+    return this.transaction(() => {
+      const existing = this.database.prepare(`
+        SELECT command_id, fingerprint FROM commands
+        WHERE command_id = ? OR feeding_id = ?
+      `).get(commandId, feedingId);
+      if (existing) {
+        if (
+          readString(existing, 'command_id') !== commandId
+          || readString(existing, 'fingerprint') !== fingerprint
+        ) {
+          throw new ManualCommandConflictError(commandId);
+        }
+        return false;
+      }
+
+      this.database.prepare(`
+        INSERT INTO commands(
+          command_id, feeding_id, fingerprint, payload_json, expires_at, phase, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'received', ?, ?)
+      `).run(commandId, feedingId, fingerprint, payload, expiresAt, createdAt, new Date().toISOString());
+      return true;
+    });
+  }
+
+  getNextPendingManualAck(commandId?: CommandId): ManualCommandAckIntent | null {
+    this.assertOpen();
+    const id = commandId === undefined ? null : commandIdSchema.parse(commandId);
+    const row = this.database.prepare(`
+      SELECT command_id, feeding_id, expires_at, ack_started_at
+      FROM commands
+      WHERE phase = 'ack_intent' AND (? IS NULL OR command_id = ?)
+      ORDER BY julianday(ack_started_at), command_id
+      LIMIT 1
+    `).get(id, id);
+    return row ? readManualAckIntent(row) : null;
+  }
+
+  recordManualAckIntent(commandId: CommandId, startedAt: UtcDateTime): ManualCommandAckIntent | null {
+    this.assertOpen();
+    const id = commandIdSchema.parse(commandId);
+    const timestamp = utcDateTimeSchema.parse(startedAt);
+    return this.transaction(() => {
+      const row = this.database.prepare(`
+        UPDATE commands
+        SET phase = 'ack_intent', ack_started_at = ?, updated_at = ?
+        WHERE command_id = ? AND phase = 'received' AND ack_started_at IS NULL
+          AND julianday(created_at) <= julianday(?) AND julianday(expires_at) > julianday(?)
+        RETURNING command_id, feeding_id, expires_at, ack_started_at
+      `).get(timestamp, new Date().toISOString(), id, timestamp, timestamp);
+      return row ? readManualAckIntent(row) : null;
+    });
+  }
+
+  resolveManualAck(intent: ManualCommandAckIntent, phase: 'acked' | 'quarantined'): void {
+    this.assertOpen();
+    const result = this.database.prepare(`
+      UPDATE commands
+      SET phase = ?, updated_at = ?
+      WHERE command_id = ? AND feeding_id = ? AND ack_started_at = ? AND phase = 'ack_intent'
+    `).run(phase, new Date().toISOString(), intent.commandId, intent.feedingId, intent.startedAt);
+    if (sqliteIntegerToNumber(result.changes, 'changed row count') !== 1) {
+      throw new Error(`Manual command ${intent.commandId} acknowledgement is not pending`);
+    }
+  }
+
+  recordManualActuationIntent(commandId: CommandId, serverNow: UtcDateTime): ManualFeedingAttempt | null {
+    this.assertOpen();
+    const id = commandIdSchema.parse(commandId);
+    const now = utcDateTimeSchema.parse(serverNow);
+    return this.transaction(() => {
+      const row = this.database.prepare(`
+        UPDATE commands
+        SET phase = 'actuation_intent', updated_at = ?
+        WHERE command_id = ? AND phase = 'acked' AND julianday(expires_at) > julianday(?)
+        RETURNING command_id, feeding_id, created_at, expires_at, ack_started_at,
+                  json_extract(payload_json, '$.portion_grams') AS portion_grams
+      `).get(now, id, now);
+      if (!row) return null;
+
+      const attempt = readManualFeedingAttempt(row);
+      this.database.prepare(`
+        INSERT INTO feedings(
+          feeding_id, source, command_id, portion_grams_cents, status, created_at, started_at
+        ) VALUES (?, 'manual', ?, ?, 'running', ?, ?)
+      `).run(attempt.feedingId, id, gramsToCents(attempt.portionGrams), attempt.createdAt, attempt.startedAt);
+      return attempt;
+    });
+  }
+
+  listInterruptedManualFeedings(): ManualFeedingAttempt[] {
+    this.assertOpen();
+    return this.database.prepare(`
+      SELECT command_id, feeding_id, created_at, expires_at, ack_started_at,
+             json_extract(payload_json, '$.portion_grams') AS portion_grams
+      FROM commands
+      WHERE phase = 'actuation_intent'
+      ORDER BY julianday(ack_started_at), command_id
+    `).all().map(readManualFeedingAttempt);
+  }
+
   getFeeding(feedingId: FeedingId): StoredLocalFeeding | null {
     this.assertOpen();
     const validatedFeedingId = feedingIdSchema.parse(feedingId);
@@ -350,6 +523,16 @@ export class SqliteLocalStore implements LocalStore {
       );
       if (sqliteIntegerToNumber(result.changes, 'changed row count') !== 1) {
         throw new FeedingStateConflictError(completion.feedingId);
+      }
+      if (existing.source === 'manual') {
+        const command = this.database.prepare(`
+          UPDATE commands
+          SET phase = 'terminal', updated_at = ?
+          WHERE command_id = ? AND feeding_id = ? AND phase = 'actuation_intent' AND ack_started_at = ?
+        `).run(completion.finishedAt, existing.commandId, existing.feedingId, completion.startedAt);
+        if (sqliteIntegerToNumber(command.changes, 'changed row count') !== 1) {
+          throw new FeedingStateConflictError(completion.feedingId);
+        }
       }
       return this.enqueueOutboxWithinTransaction(outbox);
     });
@@ -514,12 +697,21 @@ export class SqliteLocalStore implements LocalStore {
     return this.transaction(() => this.enqueueOutboxWithinTransaction(message));
   }
 
-  listPendingOutbox(limit: number, availableAt: UtcDateTime): OutboxMessage[] {
+  getOutboxMessage(id: number): OutboxMessage | null {
+    this.assertOpen();
+    assertPositiveSafeInteger(id, 'id');
+    const row = this.database.prepare('SELECT * FROM outbox WHERE id = ?').get(id);
+    return row ? readOutboxMessage(row) : null;
+  }
+
+  listPendingOutbox(limit: number, availableAt: UtcDateTime, kinds?: readonly OutboxKind[]): OutboxMessage[] {
     this.assertOpen();
     if (!Number.isSafeInteger(limit) || limit < 1) {
       throw new RangeError('limit must be a positive safe integer');
     }
     const parsedAvailableAt = utcDateTimeSchema.parse(availableAt);
+    if (kinds?.length === 0) return [];
+    const kindFilter = kinds ? `AND kind IN (${kinds.map(() => '?').join(', ')})` : '';
     const rows = this.database.prepare(`
       SELECT
         id,
@@ -529,13 +721,16 @@ export class SqliteLocalStore implements LocalStore {
         attempt_count,
         next_attempt_at,
         last_error,
-        created_at
+        created_at,
+        delivered_at,
+        failed_at
       FROM outbox
-      WHERE delivered_at IS NULL
+      WHERE delivered_at IS NULL AND failed_at IS NULL
         AND julianday(next_attempt_at) <= julianday(?)
-      ORDER BY julianday(created_at), id
+        ${kindFilter}
+      ORDER BY julianday(next_attempt_at), id
       LIMIT ?
-    `).all(parsedAvailableAt, limit);
+    `).all(parsedAvailableAt, ...(kinds ?? []), limit);
     return rows.map(readOutboxMessage);
   }
 
@@ -550,7 +745,7 @@ export class SqliteLocalStore implements LocalStore {
       SET attempt_count = attempt_count + 1,
           next_attempt_at = ?,
           last_error = ?
-      WHERE id = ? AND delivered_at IS NULL
+      WHERE id = ? AND delivered_at IS NULL AND failed_at IS NULL
     `).run(parsedNextAttemptAt, lastError, id);
     return sqliteIntegerToNumber(result.changes, 'changed row count') === 1;
   }
@@ -562,8 +757,22 @@ export class SqliteLocalStore implements LocalStore {
     const result = this.database.prepare(`
       UPDATE outbox
       SET delivered_at = ?, last_error = NULL
-      WHERE id = ? AND delivered_at IS NULL
+      WHERE id = ? AND delivered_at IS NULL AND failed_at IS NULL
     `).run(parsedDeliveredAt, id);
+    return sqliteIntegerToNumber(result.changes, 'changed row count') === 1;
+  }
+
+  markOutboxFailed(id: number, failedAt: UtcDateTime, lastError: string): boolean {
+    this.assertOpen();
+    assertPositiveSafeInteger(id, 'id');
+    const parsedFailedAt = utcDateTimeSchema.parse(failedAt);
+    if (lastError.trim().length === 0) throw new TypeError('lastError must not be blank');
+
+    const result = this.database.prepare(`
+      UPDATE outbox
+      SET attempt_count = attempt_count + 1, failed_at = ?, last_error = ?
+      WHERE id = ? AND delivered_at IS NULL AND failed_at IS NULL
+    `).run(parsedFailedAt, lastError, id);
     return sqliteIntegerToNumber(result.changes, 'changed row count') === 1;
   }
 
@@ -717,6 +926,38 @@ function heartbeatPayloadEquals(
     && left.error_message === right.error_message;
 }
 
+function readManualCommand(row: Record<string, unknown>): ManualCommand {
+  return {
+    commandId: commandIdSchema.parse(readString(row, 'command_id')),
+    feedingId: feedingIdSchema.parse(readString(row, 'feeding_id')),
+    portionGrams: portionGramsSchema.parse(row.portion_grams),
+    createdAt: utcDateTimeSchema.parse(readString(row, 'created_at')),
+    expiresAt: utcDateTimeSchema.parse(readString(row, 'expires_at')),
+  };
+}
+
+function readManualFeedingAttempt(row: Record<string, unknown>): ManualFeedingAttempt {
+  const { commandId, feedingId, portionGrams, createdAt } = readManualCommand(row);
+  return {
+    source: 'manual',
+    commandId,
+    feedingId,
+    scheduleId: null,
+    portionGrams,
+    createdAt,
+    startedAt: utcDateTimeSchema.parse(readString(row, 'ack_started_at')),
+  };
+}
+
+function readManualAckIntent(row: Record<string, unknown>): ManualCommandAckIntent {
+  return {
+    commandId: commandIdSchema.parse(readString(row, 'command_id')),
+    feedingId: feedingIdSchema.parse(readString(row, 'feeding_id')),
+    expiresAt: utcDateTimeSchema.parse(readString(row, 'expires_at')),
+    startedAt: utcDateTimeSchema.parse(readString(row, 'ack_started_at')),
+  };
+}
+
 function validateFeedingIntent(intent: FeedingIntent): void {
   feedingIdSchema.parse(intent.feedingId);
   portionGramsSchema.parse(intent.portionGrams);
@@ -862,6 +1103,8 @@ function readOutboxMessage(row: Record<string, unknown>): OutboxMessage {
     nextAttemptAt: utcDateTimeSchema.parse(readString(row, 'next_attempt_at')),
     lastError: readNullableString(row, 'last_error'),
     createdAt: utcDateTimeSchema.parse(readString(row, 'created_at')),
+    deliveredAt: utcDateTimeSchema.nullable().parse(row.delivered_at),
+    failedAt: utcDateTimeSchema.nullable().parse(row.failed_at),
   };
 }
 
