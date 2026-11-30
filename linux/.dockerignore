@@ -1,0 +1,15 @@
+node_modules
+dist
+coverage
+data
+secrets
+.env
+.env.*
+*.log
+*.sqlite*
+*.db*
+*.sock
+.git
+tests
+.vscode
+.idea

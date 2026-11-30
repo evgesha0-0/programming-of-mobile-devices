@@ -1,0 +1,94 @@
+name: smart-cat-feeder
+
+x-backend: &backend
+  image: smart-cat-feeder-backend:local
+  build:
+    context: ./backend
+  environment: &backend-environment
+    NODE_ENV: production
+    HOST: 0.0.0.0
+    PORT: "3000"
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+    DB_HOST: postgres
+    DB_PORT: "5432"
+    DB_NAME: ${DB_NAME:-smart_cat_feeder}
+    DB_USER: ${DB_USER:-feeder}
+    DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the root .env file}
+  init: true
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-smart_cat_feeder}
+      POSTGRES_USER: ${DB_USER:-feeder}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the root .env file}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  migrate:
+    <<: *backend
+    command: ["node", "dist/db/migrate.js"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    <<: *backend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-3000}:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/ready', {signal: AbortSignal.timeout(3000)}).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  simulator:
+    profiles: [simulator]
+    build:
+      context: ./linux
+    image: smart-cat-feeder-linux:local
+    init: true
+    restart: unless-stopped
+    # Share backend's network namespace so local HTTP stays on loopback,
+    # as required by Linux runtime configuration. No security bypass is needed.
+    network_mode: service:backend
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      HARDWARE_ADAPTER: simulator
+      BACKEND_URL: http://127.0.0.1:3000
+      DEVICE_ID: ${DEVICE_ID:-}
+      DEVICE_TOKEN: ${DEVICE_TOKEN:-}
+      SQLITE_PATH: /app/data/device.sqlite
+      SIMULATOR_SCENARIO: ${SIMULATOR_SCENARIO:-normal}
+      SIMULATOR_AUTO_ADVANCE: "true"
+      SIMULATOR_SOCKET_PATH: /tmp/smart-cat-feeder-simulator.sock
+    volumes:
+      - simulator_data:/app/data
+
+volumes:
+  postgres_data:
+  simulator_data:
