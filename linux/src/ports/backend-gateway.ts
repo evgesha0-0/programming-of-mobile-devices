@@ -27,12 +27,13 @@ export interface BackendGateway {
     commandId: CommandId,
     request: AcknowledgeCommandRequest,
   ): Promise<BackendGatewayResult<AcknowledgeCommandResponse>>;
+  // Stored JSON is sent verbatim in one HTTP attempt; the outbox owns its retries.
   reportManualFeedingResult(
     feedingId: FeedingId,
-    request: ManualFeedingResultRequest,
+    request: ManualFeedingResultRequest | string,
   ): Promise<BackendGatewayResult<ManualFeedingResultResponse>>;
   reportScheduledFeedingEvent(
-    request: ScheduledFeedingEventRequest,
+    request: ScheduledFeedingEventRequest | string,
   ): Promise<BackendGatewayResult<ScheduledFeedingEventResponse>>;
   close(): void;
 }
@@ -153,4 +154,16 @@ export class BackendGatewayClosedError extends BackendGatewayError {
     super('Backend gateway is closed', { disposition: 'fatal' });
     this.name = 'BackendGatewayClosedError';
   }
+}
+
+export function isPermanentOutboxDeliveryError(error: unknown): error is BackendGatewayError {
+  return error instanceof BackendContractError || (
+    error instanceof BackendGatewayError && (
+      error.disposition === 'quarantine' || (
+        error.disposition === 'fatal' && error.statusCode !== null
+        && error.statusCode >= 400 && error.statusCode < 500
+        && error.statusCode !== 401 && error.statusCode !== 403
+      )
+    )
+  );
 }

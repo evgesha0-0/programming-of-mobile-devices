@@ -2,11 +2,15 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 
 import {
-  FeedingOrchestrator,
+  CommandPoller,
   DeviceStateReporter,
+  FeedingOrchestrator,
+  ManualCommandQueue,
+  ManualFeedingWorker,
 } from '../../src/application/index.js';
 import { SqliteLocalStore } from '../../src/adapters/storage-sqlite/index.js';
 import {
@@ -19,11 +23,15 @@ import {
   scheduleIdSchema,
   utcDateTimeSchema,
 } from '../../src/domain/index.js';
-import { createJsonLogger, LoggerTelemetry } from '../../src/observability/index.js';
+import { createJsonLogger, LoggerTelemetry, type JsonLogger } from '../../src/observability/index.js';
 import {
+  BackendConflictError,
+  BackendTransportError,
   OutboxConflictError,
   type BackendGateway,
-  type FeedingIntent,
+  type Clock,
+  type ManualCommand,
+  type ScheduledFeedingIntent,
 } from '../../src/ports/index.js';
 import {
   createDigitalTwin,
@@ -73,11 +81,14 @@ test('manual and scheduled executions use the same deterministic physical pipeli
     first,
     first.orchestrator.execute(scheduledIntent(first, 15), new AbortController().signal),
   );
+  second.store.recordManualCommand(manualCommand(second, 15));
+  deliverHeartbeat(second);
   const manual = await driveUntilSettled(
     second,
-    second.orchestrator.execute(manualIntent(second, 15), new AbortController().signal),
+    second.orchestrator.executeNextManual(commandQueue(second), new AbortController().signal),
   );
 
+  assert.ok(manual);
   assert.equal(scheduled.actualGrams, manual.actualGrams);
   assert.equal(manual.status, 'completed');
   assert.equal(
@@ -91,6 +102,230 @@ test('manual and scheduled executions use the same deterministic physical pipeli
     )[0]?.kind,
     'manual_result',
   );
+});
+
+test('manual feeding does not touch the motor after a refused or lost ack', async (t) => {
+  for (const failure of [
+    new BackendConflictError('req-refused', 'CONFLICT'),
+    new BackendTransportError(1, new Error('offline')),
+  ]) {
+    const harness = createHarness(t, 'normal', failure.name);
+    const command = manualCommand(harness, 8);
+    harness.store.recordManualCommand(command);
+    deliverHeartbeat(harness);
+    const queue = commandQueue(harness, async () => {
+      assert.equal(harness.twin.executionLock.isLocked(), true);
+      throw failure;
+    });
+
+    assert.equal(await manualWorker(harness, queue).tick(new AbortController().signal), null);
+    assert.equal(harness.twin.executionLock.isLocked(), false);
+    assert.equal(harness.twin.gpio.transitions().length, 0);
+    assert.equal(harness.store.getFeeding(command.feedingId), null);
+  }
+});
+
+test('the shared lease spans manual ack through actuation and excludes scheduled feeding', async (t) => {
+  const harness = createHarness(t, 'normal', 'shared-lease');
+  const command = manualCommand(harness, 8);
+  const scheduled = scheduledIntent(harness, 8);
+  harness.store.recordManualCommand(command);
+  deliverHeartbeat(harness);
+  const signal = new AbortController().signal;
+  let notifyAck!: () => void;
+  let releaseAck!: () => void;
+  const ackRequested = new Promise<void>((resolve) => { notifyAck = resolve; });
+  const ackReply = new Promise<void>((resolve) => { releaseAck = resolve; });
+  let ackStartedAt = '';
+  const queue = commandQueue(harness, async (id, request) => {
+    ackStartedAt = request.started_at;
+    notifyAck();
+    await ackReply;
+    return acceptAck(id, request);
+  });
+
+  const startMotor = harness.twin.motor.start.bind(harness.twin.motor);
+  let starts = 0;
+  t.mock.method(harness.twin.motor, 'start', (motorSignal: AbortSignal) => {
+    if (starts++ === 0) {
+      const reader = new DatabaseSync(harness.databasePath, { readOnly: true });
+      try {
+        const row = reader.prepare(`
+          SELECT commands.phase, feedings.status, feedings.started_at FROM commands
+          JOIN feedings USING (feeding_id) WHERE commands.command_id = ?
+        `).get(command.commandId);
+        assert.equal(row?.phase, 'actuation_intent');
+        assert.equal(row?.status, 'running');
+        assert.equal(row?.started_at, ackStartedAt);
+      } finally {
+        reader.close();
+      }
+      assert.equal(harness.store.getFeeding(scheduled.feedingId), null);
+    } else {
+      assert.equal(harness.store.getFeeding(command.feedingId)?.status, 'completed');
+      assert.equal(harness.twin.motor.getState(), 'stopped');
+    }
+    return startMotor(motorSignal);
+  });
+
+  const manualRun = harness.orchestrator.executeNextManual(queue, signal);
+  const scheduledRun = harness.orchestrator.execute(scheduled, signal);
+  await ackRequested;
+  await harness.twin.clock.advanceBy(250);
+  assert.equal(harness.twin.executionLock.isLocked(), true);
+  assert.equal(harness.twin.gpio.transitions().length, 0);
+  assert.equal(harness.store.getFeeding(scheduled.feedingId), null);
+  releaseAck();
+
+  const [manualResult, scheduledResult] = await driveUntilSettled(
+    harness, Promise.all([manualRun, scheduledRun]), 10_000,
+  );
+  assert.equal(manualResult?.status, 'completed');
+  assert.equal(manualResult.startedAt, ackStartedAt);
+  assert.equal(scheduledResult.status, 'completed');
+  assert.equal(starts, 2);
+  assert.equal(harness.twin.executionLock.isLocked(), false);
+});
+
+test('repeated pending delivery never dispenses again and the result uses the ack identity', async (t) => {
+  const harness = createHarness(t, 'normal', 'duplicate-pending');
+  const command = manualCommand(harness, 8);
+  deliverHeartbeat(harness, 1_500);
+  await pollManualCommand(harness, command);
+  const signal = new AbortController().signal;
+  let ackCount = 0;
+  let ackStartedAt = '';
+  const queue = commandQueue(harness, (id, request) => {
+    ackCount += 1;
+    assert.equal(id, command.commandId);
+    assert.equal(request.feeding_id, command.feedingId);
+    ackStartedAt = request.started_at;
+    return acceptAck(id, request);
+  });
+  const worker = manualWorker(harness, queue);
+
+  assert.equal((await driveUntilSettled(harness, worker.tick(signal)))?.status, 'completed');
+  const [queued] = harness.store.listPendingOutbox(10, '2099-01-01T00:00:00.000Z', ['manual_result']);
+  assert.equal(queued?.aggregateId, command.feedingId);
+  const payload = manualFeedingResultRequestSchema.parse(JSON.parse(queued.payload));
+  assert.equal(payload.command_id, command.commandId);
+  assert.equal(payload.started_at, ackStartedAt);
+  assert.equal(payload.status, 'completed');
+  const transitions = harness.twin.gpio.transitions();
+  assert.equal(transitions.filter(({ line, value }) => line === 'motor_enable' && value).length, 1);
+  await pollManualCommand(harness, command);
+  assert.equal(await worker.tick(signal), null);
+  assert.deepEqual(harness.twin.gpio.transitions(), transitions);
+  assert.equal(ackCount, 1);
+  assert.deepEqual(harness.store.listPendingOutbox(10, '2099-01-01T00:00:00.000Z'), [queued]);
+});
+
+test('startup reconciles the original unconfirmed ack after expiry without starting the motor', async (t) => {
+  const previous = createHarness(t, 'normal', 'expired-ack-replay');
+  const command = { ...manualCommand(previous, 8), expiresAt: '2026-11-21T13:00:01.000Z' };
+  previous.store.recordManualCommand(command);
+  deliverHeartbeat(previous);
+  assert.ok(previous.store.recordManualAckIntent(command.commandId, initialTime));
+  const harness = previous.restart();
+  await harness.twin.clock.advanceBy(1_000);
+  let replays = 0;
+  const queue = commandQueue(harness, (id, request) => {
+    replays += 1;
+    assert.equal(id, command.commandId);
+    assert.deepEqual(request, { feeding_id: command.feedingId, started_at: initialTime, status: 'running' });
+    return acceptAck(id, request);
+  });
+
+  await runManualStartup(harness, queue);
+  assert.equal(replays, 1);
+  assert.equal(harness.store.getNextPendingManualAck(), null);
+  assert.equal(harness.store.getFeeding(command.feedingId), null);
+  assert.equal(harness.twin.gpio.transitions().length, 0);
+});
+
+test('startup finalizes an interrupted attempt as failed without measuring or dispensing again', async (t) => {
+  const previous = createHarness(t, 'normal', 'restart-attempt');
+  const command = manualCommand(previous, 8);
+  const startedAt = '2026-11-21T13:00:01.500Z';
+  previous.store.recordManualCommand(command);
+  const ack = previous.store.recordManualAckIntent(command.commandId, startedAt);
+  assert.ok(ack);
+  previous.store.resolveManualAck(ack, 'acked');
+  assert.ok(previous.store.recordManualActuationIntent(command.commandId, startedAt));
+  const harness = previous.restart();
+
+  t.mock.method(harness.twin.weightSensor, 'tare', () => assert.fail('Recovery must not tare the sensor'));
+  t.mock.method(harness.twin.weightSensor, 'readGrams', () => assert.fail('Recovery must not read the sensor'));
+  await runManualStartup(harness, commandQueue(harness, unexpectedAck));
+  const [message] = harness.store.listPendingOutbox(10, initialTime, ['manual_result']);
+  assert.equal(message?.aggregateId, command.feedingId);
+  const payload = manualFeedingResultRequestSchema.parse(JSON.parse(message.payload));
+  assert.equal(payload.command_id, command.commandId);
+  assert.equal(payload.status, 'failed');
+  assert.equal(payload.started_at, startedAt);
+  assert.equal(payload.finished_at, startedAt);
+  assert.equal(payload.actual_grams, null);
+  assert.equal(payload.error_code, 'INTERNAL_ERROR');
+  assert.match(payload.error_message, /interrupted by a restart/);
+  assert.equal(harness.store.getFeeding(command.feedingId)?.terminalPayload, message.payload);
+  assert.equal(harness.store.listInterruptedManualFeedings().length, 0);
+  assert.equal(harness.store.recordManualCommand(command), false);
+  assert.equal(harness.store.getFeeding(command.feedingId)?.status, 'failed');
+  assert.equal(harness.twin.gpio.transitions().length, 0);
+
+  const again = harness.restart();
+  await runManualStartup(again, commandQueue(again, unexpectedAck));
+  assert.deepEqual(again.store.listPendingOutbox(10, initialTime, ['manual_result']), [message]);
+  assert.equal(again.store.getFeeding(command.feedingId)?.status, 'failed');
+  assert.equal(again.twin.gpio.transitions().length, 0);
+});
+
+test('a restart between successful ack and actuation records at most one physical attempt', async (t) => {
+  const previous = createHarness(t, 'normal', 'restart-after-ack');
+  const command = manualCommand(previous, 8);
+  previous.store.recordManualCommand(command);
+  deliverHeartbeat(previous);
+  const interrupted = new Error('Stopped before recording actuation');
+  t.mock.method(previous.store, 'recordManualActuationIntent', () => { throw interrupted; });
+  await assert.rejects(
+    previous.orchestrator.executeNextManual(commandQueue(previous), new AbortController().signal),
+    (error) => error === interrupted,
+  );
+  assert.equal(previous.store.getNextManualCommandWork(initialTime)?.phase, 'acked');
+  assert.equal(previous.store.getFeeding(command.feedingId), null);
+  assert.equal(previous.twin.gpio.transitions().length, 0);
+
+  const harness = previous.restart();
+  await harness.twin.clock.advanceBy(1_000);
+  const queue = commandQueue(harness, unexpectedAck);
+  await runManualStartup(harness, queue);
+  const [queued] = harness.store.listPendingOutbox(10, '2099-01-01T00:00:00.000Z', ['manual_result']);
+  assert.equal(queued?.aggregateId, command.feedingId);
+  const payload = manualFeedingResultRequestSchema.parse(JSON.parse(queued.payload));
+  assert.equal(payload.status, 'completed');
+  assert.equal(payload.started_at, initialTime);
+  assert.equal(harness.store.getFeeding(command.feedingId)?.status, 'completed');
+  await runManualStartup(harness, queue);
+  assert.equal(harness.twin.gpio.transitions().filter(({ line, value }) => line === 'motor_enable' && value).length, 1);
+});
+
+test('startup leaves the exact saved result queued without rerunning a finished feeding', async (t) => {
+  const previous = createHarness(t, 'normal', 'restart-outbox');
+  const command = manualCommand(previous, 8);
+  previous.store.recordManualCommand(command);
+  deliverHeartbeat(previous);
+  const saved = await driveUntilSettled(previous, previous.orchestrator.executeNextManual(
+    commandQueue(previous), new AbortController().signal,
+  ));
+  assert.ok(saved);
+  const pending = previous.store.getOutboxMessage(saved.outboxId);
+  assert.equal(pending?.payload, saved.terminalPayload);
+  const restored = previous.restart();
+  await restored.twin.clock.advanceTo(previous.twin.clock.now());
+  await runManualStartup(restored, commandQueue(restored, unexpectedAck));
+  assert.deepEqual(restored.store.getOutboxMessage(saved.outboxId), pending);
+  assert.equal(restored.store.getFeeding(command.feedingId)?.status, 'completed');
+  assert.equal(restored.twin.gpio.transitions().length, 0);
 });
 
 test('motor jam produces MOTOR_ERROR and always performs safe stop', async (t) => {
@@ -183,10 +418,13 @@ test('outbox conflict rolls terminal update back to running', async (t) => {
 });
 
 interface Harness {
+  readonly databasePath: string;
   readonly store: SqliteLocalStore;
   readonly twin: ReturnType<typeof createDigitalTwin>;
   readonly reporter: DeviceStateReporter;
   readonly orchestrator: FeedingOrchestrator;
+  readonly logger: JsonLogger;
+  restart(): Harness;
 }
 
 function createHarness(
@@ -196,42 +434,54 @@ function createHarness(
   maximumExecutionMs = 5_000,
 ): Harness {
   const directory = mkdtempSync(join(tmpdir(), 'smart-cat-feeder-orchestrator-'));
-  const store = SqliteLocalStore.open({ databasePath: join(directory, 'device.sqlite') });
+  const databasePath = join(directory, 'device.sqlite');
+  let store = SqliteLocalStore.open({ databasePath });
   t.after(() => {
     store.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  const logger = createJsonLogger({ level: 'error', sink: () => {} });
-  const telemetry = new LoggerTelemetry(logger);
-  const twin = createDigitalTwin({ seed, initialTime, scenario, telemetry });
-  const reporter = new DeviceStateReporter({
-    deviceId,
-    firmwareVersion: '0.1.0',
-    heartbeatIntervalMs: 30_000,
-    maxClockSkewMs: 30_000,
-    gateway: { close() {} } as BackendGateway,
-    store,
-    clock: twin.clock,
-    logger,
-  });
-  return {
-    store,
-    twin,
-    reporter,
-    orchestrator: new FeedingOrchestrator({
+  return buildHarness();
+
+  function buildHarness(): Harness {
+    const logger = createJsonLogger({ level: 'error', sink: () => {} });
+    const telemetry = new LoggerTelemetry(logger);
+    const twin = createDigitalTwin({ seed, initialTime, scenario, telemetry });
+    const reporter = new DeviceStateReporter({
+      deviceId,
+      firmwareVersion: '0.1.0',
+      heartbeatIntervalMs: 30_000,
+      maxClockSkewMs: 30_000,
+      gateway: { close() {} } as BackendGateway,
       store,
-      executionLock: twin.executionLock,
-      motor: twin.motor,
-      weightSensor: twin.weightSensor,
       clock: twin.clock,
-      deviceStateReporter: reporter,
-      telemetry,
-      maximumExecutionMs,
-    }),
-  };
+      logger,
+    });
+    return {
+      databasePath,
+      store,
+      twin,
+      reporter,
+      logger,
+      orchestrator: new FeedingOrchestrator({
+        store,
+        executionLock: twin.executionLock,
+        motor: twin.motor,
+        weightSensor: twin.weightSensor,
+        clock: twin.clock,
+        deviceStateReporter: reporter,
+        telemetry,
+        maximumExecutionMs,
+      }),
+      restart() {
+        store.close();
+        store = SqliteLocalStore.open({ databasePath });
+        return buildHarness();
+      },
+    };
+  }
 }
 
-function scheduledIntent(harness: Harness, portionGrams: number): FeedingIntent {
+function scheduledIntent(harness: Harness, portionGrams: number): ScheduledFeedingIntent {
   return {
     feedingId: harness.twin.idGenerator.generateFeedingId(),
     source: 'scheduled',
@@ -242,15 +492,107 @@ function scheduledIntent(harness: Harness, portionGrams: number): FeedingIntent 
   };
 }
 
-function manualIntent(harness: Harness, portionGrams: number): FeedingIntent {
+function manualCommand(harness: Harness, portionGrams: number): ManualCommand {
+  const now = harness.twin.clock.now();
   return {
     feedingId: harness.twin.idGenerator.generateFeedingId(),
-    source: 'manual',
     commandId,
-    scheduleId: null,
     portionGrams,
-    createdAt: utcDateTimeSchema.parse(harness.twin.clock.now().toISOString()),
+    createdAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + 60_000).toISOString(),
   };
+}
+
+const acceptAck: BackendGateway['acknowledgeCommand'] = async (id, request) => ({
+  requestId: null,
+  data: { command_id: id, ...request },
+});
+
+const unexpectedAck: BackendGateway['acknowledgeCommand'] = async () => assert.fail('Unexpected ack');
+
+function commandQueue(
+  harness: Harness,
+  acknowledgeCommand: BackendGateway['acknowledgeCommand'] = acceptAck,
+): ManualCommandQueue {
+  return new ManualCommandQueue({
+    store: harness.store,
+    gateway: { acknowledgeCommand },
+    clock: harness.twin.clock,
+    maxClockSkewMs: 30_000,
+  });
+}
+
+function manualWorker(
+  harness: Harness,
+  queue: ManualCommandQueue,
+  clock: Clock = harness.twin.clock,
+): ManualFeedingWorker {
+  return new ManualFeedingWorker({
+    queue,
+    feedingOrchestrator: harness.orchestrator,
+    store: harness.store,
+    clock,
+    logger: harness.logger,
+    intervalMs: 5_000,
+  });
+}
+
+async function runManualStartup(
+  harness: Harness,
+  queue: ManualCommandQueue,
+): Promise<void> {
+  const controller = new AbortController();
+  const worker = manualWorker(harness, queue, {
+    now: () => harness.twin.clock.now(),
+    async sleep() { controller.abort(); },
+  });
+  await driveUntilSettled(harness, worker.run(controller.signal));
+}
+
+function deliverHeartbeat(harness: Harness, clockOffsetMs = 0): void {
+  const now = harness.twin.clock.now();
+  const reportedAt = now.toISOString();
+  harness.store.savePendingHeartbeat({
+    status: 'online',
+    reported_at: reportedAt,
+    firmware_version: '0.1.0',
+    error_code: null,
+    error_message: null,
+  });
+  assert.equal(harness.store.markHeartbeatDelivered({
+    reportedAt,
+    serverTime: new Date(now.getTime() + clockOffsetMs).toISOString(),
+    clockOffsetMs,
+    requestId: null,
+  }), true);
+}
+
+async function pollManualCommand(harness: Harness, command: ManualCommand): Promise<void> {
+  const controller = new AbortController();
+  const poller = new CommandPoller({
+    deviceId,
+    pollIntervalMs: 5_000,
+    store: harness.store,
+    clock: { async sleep() { controller.abort(); } },
+    logger: harness.logger,
+    gateway: {
+      async getPendingCommands() {
+        return { requestId: null, data: {
+          server_time: harness.twin.clock.now().toISOString(),
+          items: [{
+            command_id: command.commandId,
+            feeding_id: command.feedingId,
+            device_id: deviceId,
+            status: 'pending',
+            portion_grams: command.portionGrams,
+            created_at: command.createdAt,
+            expires_at: command.expiresAt,
+          }],
+        } };
+      },
+    },
+  });
+  await poller.run(controller.signal);
 }
 
 async function driveUntilSettled<T>(

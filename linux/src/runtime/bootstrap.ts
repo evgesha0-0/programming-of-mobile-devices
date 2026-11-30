@@ -5,9 +5,13 @@ import {
   type RuntimeConfig,
 } from '../config/index.js';
 import {
+  CommandPoller,
   DeviceStateReporter,
   FeedingOrchestrator,
   LocalScheduler,
+  ManualCommandQueue,
+  ManualFeedingWorker,
+  OutboxDeliveryService,
   ScheduleSyncService,
 } from '../application/index.js';
 import { serviceMetadata } from '../app.js';
@@ -51,13 +55,16 @@ export interface RunningRuntime extends RuntimeResource {
   readonly config: RuntimeConfig;
   readonly logger: JsonLogger;
   readonly localStore: LocalStore;
-  readonly backendGateway: BackendGateway;
   readonly deviceStateReporter: DeviceStateReporter;
   readonly scheduleSyncService: ScheduleSyncService;
+  readonly commandPoller: CommandPoller;
+  readonly manualFeedingWorker: ManualFeedingWorker;
+  readonly outboxDeliveryService: OutboxDeliveryService;
   readonly digitalTwin: ReturnType<typeof createDigitalTwin>;
   readonly simulatorControlServer: SimulatorControlServer;
   readonly feedingOrchestrator: FeedingOrchestrator;
   readonly localScheduler: LocalScheduler;
+  closeNetwork(): void;
 }
 
 const defaultDependencies: RuntimeDependencies = Object.freeze({
@@ -92,10 +99,19 @@ export function bootstrapRuntime(options: BootstrapRuntimeOptions = {}): Running
   let backendGateway: BackendGateway;
   let deviceStateReporter: DeviceStateReporter;
   let scheduleSyncService: ScheduleSyncService;
+  let commandPoller: CommandPoller;
+  let manualFeedingWorker: ManualFeedingWorker;
+  let outboxDeliveryService: OutboxDeliveryService;
   let digitalTwin: ReturnType<typeof createDigitalTwin>;
   let simulatorControlServer: SimulatorControlServer;
   let feedingOrchestrator: FeedingOrchestrator;
   let localScheduler: LocalScheduler;
+  let networkClosed = false;
+  const closeNetwork = (): void => {
+    if (networkClosed) return;
+    networkClosed = true;
+    backendGateway.close();
+  };
   try {
     localStore = dependencies.openStore(config.sqlitePath);
     resources.push(localStore);
@@ -107,7 +123,7 @@ export function bootstrapRuntime(options: BootstrapRuntimeOptions = {}): Running
       backoffInitialMs: config.backoff.initialMs,
       backoffMaxMs: config.backoff.maxMs,
     }, logger);
-    resources.push(backendGateway);
+    resources.push({ close: closeNetwork });
     const clock = new SystemClock();
     deviceStateReporter = new DeviceStateReporter({
       deviceId: config.deviceId,
@@ -126,6 +142,20 @@ export function bootstrapRuntime(options: BootstrapRuntimeOptions = {}): Running
       store: localStore,
       clock,
       logger,
+    });
+    commandPoller = new CommandPoller({
+      deviceId: config.deviceId,
+      pollIntervalMs: config.intervals.commandPollMs,
+      gateway: backendGateway,
+      store: localStore,
+      clock,
+      logger,
+    });
+    const manualCommandQueue = new ManualCommandQueue({
+      store: localStore,
+      gateway: backendGateway,
+      clock,
+      maxClockSkewMs: config.maxClockSkewMs,
     });
     const telemetry = new LoggerTelemetry(logger);
     digitalTwin = createDigitalTwin({
@@ -149,9 +179,26 @@ export function bootstrapRuntime(options: BootstrapRuntimeOptions = {}): Running
       telemetry,
       maximumExecutionMs: config.feedingTimeoutMs,
     });
+    manualFeedingWorker = new ManualFeedingWorker({
+      queue: manualCommandQueue,
+      feedingOrchestrator,
+      store: localStore,
+      clock,
+      logger,
+      intervalMs: config.intervals.commandPollMs,
+    });
+    outboxDeliveryService = new OutboxDeliveryService({
+      deviceId: config.deviceId,
+      store: localStore,
+      gateway: backendGateway,
+      clock,
+      logger,
+      pollIntervalMs: config.scheduler.tickMs,
+      backoffInitialMs: config.backoff.initialMs,
+      backoffMaxMs: config.backoff.maxMs,
+    });
     localScheduler = new LocalScheduler({
       store: localStore,
-      backendGateway,
       clock,
       idGenerator: digitalTwin.idGenerator,
       feedingOrchestrator,
@@ -177,13 +224,16 @@ export function bootstrapRuntime(options: BootstrapRuntimeOptions = {}): Running
     config,
     logger,
     localStore,
-    backendGateway,
     deviceStateReporter,
     scheduleSyncService,
+    commandPoller,
+    manualFeedingWorker,
+    outboxDeliveryService,
     digitalTwin,
     simulatorControlServer,
     feedingOrchestrator,
     localScheduler,
+    closeNetwork,
     close(): void {
       if (closed) return;
       closed = true;

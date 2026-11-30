@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
+import { HttpBackendGateway } from '../../src/adapters/backend-http/index.js';
 import {
   DeviceStateReporter,
   FeedingOrchestrator,
   LocalScheduler,
+  OutboxDeliveryService,
   SchedulerSingleFlightError,
   resolveDueOccurrences,
 } from '../../src/application/index.js';
@@ -18,14 +20,13 @@ import {
   scheduleIdSchema,
   utcDateTimeSchema,
 } from '../../src/domain/index.js';
-import type { ScheduledFeedingEventRequest } from '../../src/contracts/index.js';
+import { deviceApiPaths, scheduledFeedingEventRequestSchema } from '../../src/contracts/index.js';
 import { createJsonLogger, LoggerTelemetry } from '../../src/observability/index.js';
 import type {
   BackendGateway,
   LocalSchedule,
   LocalScheduleSnapshot,
 } from '../../src/ports/index.js';
-import { BackendTransportError } from '../../src/ports/index.js';
 import { createDigitalTwin } from '../../src/simulator/index.js';
 
 const deviceId = deviceIdSchema.parse('d6d174f4-e79f-49d1-9476-78bc99483752');
@@ -96,7 +97,7 @@ test('inactive, deleted and excessively late schedules are not due', () => {
   assert.equal(resolveDueOccurrences(schedule(), now, 300_000).length, 0);
 });
 
-test('scheduler claims feeding_id before execution and emits one history event', async (t) => {
+test('scheduler claims feeding_id before execution and queues one history event', async (t) => {
   const harness = schedulerHarness(t, {
     now: '2026-11-23T08:31:00.000Z',
     schedules: [schedule({ portionGrams: 10 })],
@@ -112,13 +113,15 @@ test('scheduler claims feeding_id before execution and emits one history event',
   const result = await tick;
   assert.equal(result.claimedOccurrences, 1);
   assert.equal(result.executedFeedings, 1);
+  assert.equal(result.queuedEvents, 1);
   const feeding = harness.store.getFeeding(claimed.feedingId);
   assert.equal(feeding?.status, 'completed');
   assert.ok((feeding?.actualGrams ?? 0) >= 10);
 
-  assert.equal(harness.delivery.sawPendingOutbox, true);
-  assert.equal(harness.delivery.events.length, 1);
-  const event = harness.delivery.events[0] as unknown as Record<string, unknown>;
+  const [queued] = harness.store.listPendingOutbox(10, '2099-01-01T00:00:00.000Z', ['scheduled_event']);
+  assert.equal(queued?.aggregateId, claimed.feedingId);
+  assert.equal(queued.payload, feeding?.terminalPayload);
+  const event = scheduledFeedingEventRequestSchema.parse(JSON.parse(queued.payload));
   assert.equal(event.source, 'scheduled');
   assert.equal(event.schedule_id, firstScheduleId);
   assert.equal(event.feeding_id, claimed.feedingId);
@@ -128,11 +131,86 @@ test('scheduler claims feeding_id before execution and emits one history event',
   const secondTick = await harness.scheduler.tick(new AbortController().signal);
   assert.equal(secondTick.duplicateOccurrences, 1);
   assert.equal(secondTick.executedFeedings, 0);
-  assert.equal(harness.delivery.events.length, 1);
-  assert.equal(harness.store.listPendingOutbox(
-    10,
-    utcDateTimeSchema.parse('2099-01-01T00:00:00.000Z'),
-  ).length, 0);
+  assert.deepEqual(harness.store.listPendingOutbox(10, '2099-01-01T00:00:00.000Z'), [queued]);
+});
+
+test('scheduled feeding completes offline and its saved event is delivered after reconnection', async (t) => {
+  const { store, scheduler, clock } = schedulerHarness(t, {
+    now: '2026-11-23T08:31:00.000Z',
+    schedules: [schedule()],
+    maximumLatenessMs: 300_000,
+  });
+  const signal = new AbortController().signal;
+  const requests: Array<{ path: string; body: string }> = [];
+  let online = false;
+  const gateway = new HttpBackendGateway({
+    backendUrl: 'https://backend.example.test',
+    deviceId,
+    deviceToken: `dvc_${'A'.repeat(43)}`,
+    requestTimeoutMs: 1_000,
+    backoffInitialMs: 100,
+    backoffMaxMs: 100,
+    async fetchImplementation(input, init) {
+      assert.equal(init?.method, 'POST');
+      const body = init?.body;
+      assert.ok(typeof body === 'string');
+      requests.push({ path: new URL(String(input)).pathname, body });
+      if (!online) throw new TypeError('Network unavailable');
+      const event = scheduledFeedingEventRequestSchema.parse(JSON.parse(body));
+      return Response.json({
+        feeding_id: event.feeding_id,
+        device_id: deviceId,
+        schedule_id: event.schedule_id,
+        source: event.source,
+        status: event.status,
+        actual_grams: event.actual_grams,
+        received_at: clock.now().toISOString(),
+      }, { status: 201 });
+    },
+  });
+  t.after(() => gateway.close());
+  const delivery = new OutboxDeliveryService({
+    deviceId,
+    store,
+    gateway,
+    clock,
+    logger: createJsonLogger({ level: 'error', sink: () => {} }),
+    pollIntervalMs: 1_000,
+    backoffInitialMs: 1_000,
+    backoffMaxMs: 1_000,
+  });
+
+  const result = await scheduler.tick(signal);
+  assert.equal(result.executedFeedings, 1);
+  assert.equal(result.queuedEvents, 1);
+  assert.deepEqual(requests, []);
+  const [queued] = store.listPendingOutbox(10, clock.now().toISOString(), ['scheduled_event']);
+  assert.ok(queued);
+  const event = scheduledFeedingEventRequestSchema.parse(JSON.parse(queued.payload));
+  const feeding = store.getFeeding(event.feeding_id);
+  assert.equal(feeding?.status, 'completed');
+  assert.equal(feeding.terminalPayload, queued.payload);
+  assert.equal(event.schedule_id, firstScheduleId);
+
+  const expectedRequest = { path: deviceApiPaths.feedingEvents(deviceId), body: queued.payload };
+  await delivery.tick(signal);
+  assert.deepEqual(requests, [expectedRequest]);
+  const retry = store.getOutboxMessage(queued.id);
+  assert.equal(retry?.attemptCount, 1);
+  assert.equal(retry.deliveredAt, null);
+  assert.equal(retry.failedAt, null);
+  assert.equal(retry.payload, queued.payload);
+
+  online = true;
+  await delivery.tick(signal);
+  assert.equal(requests.length, 1);
+  await clock.advanceTo(retry.nextAttemptAt);
+  await delivery.tick(signal);
+
+  assert.deepEqual(requests, [expectedRequest, expectedRequest]);
+  assert.deepEqual(store.getOutboxMessage(queued.id), { ...retry, deliveredAt: clock.now().toISOString(), lastError: null });
+  assert.deepEqual(store.listPendingOutbox(10, '2099-01-01T00:00:00.000Z', ['scheduled_event']), []);
+  assert.deepEqual(store.getFeeding(event.feeding_id), feeding);
 });
 
 test('scheduler is single-flight and skips another occurrence after max lateness', async (t) => {
@@ -155,41 +233,40 @@ test('scheduler is single-flight and skips another occurrence after max lateness
   assert.equal(result.dueOccurrences, 2);
   assert.equal(result.executedFeedings, 1);
   assert.equal(result.skippedLateOccurrences, 1);
-  assert.equal(result.deliveredEvents, 1);
+  assert.equal(result.queuedEvents, 1);
   assert.equal(harness.store.listPendingOutbox(
     10,
     utcDateTimeSchema.parse('2099-01-01T00:00:00.000Z'),
-  ).length, 0);
+  ).length, 1);
 });
 
-test('retryable scheduled event delivery keeps exact payload in outbox', async (t) => {
+test('scheduler stops cleanly while waiting for the manual feeding lease', async (t) => {
   const harness = schedulerHarness(t, {
     now: '2026-11-23T08:31:00.000Z',
-    schedules: [schedule({ portionGrams: 10 })],
+    schedules: [schedule()],
     maximumLatenessMs: 300_000,
-    deliveryFailure: new BackendTransportError(3, new Error('offline')),
   });
-
-  const result = await harness.scheduler.tick(new AbortController().signal);
-
-  assert.equal(result.executedFeedings, 1);
-  assert.equal(result.deliveredEvents, 0);
-  assert.equal(result.queuedEvents, 1);
-  const outbox = harness.store.listPendingOutbox(
-    10,
-    utcDateTimeSchema.parse('2099-01-01T00:00:00.000Z'),
-  );
-  assert.equal(outbox.length, 1);
-  assert.deepEqual(JSON.parse(outbox[0]?.payload ?? '{}'), harness.delivery.events[0]);
+  const controller = new AbortController();
+  const manualLease = await harness.executionLock.acquire('manual-ack', controller.signal);
+  try {
+    const running = harness.scheduler.run(controller.signal);
+    const claimed = harness.store.getScheduleOccurrence(`${firstScheduleId}:2026-11-23T08:30:00[UTC]`);
+    assert.ok(claimed);
+    controller.abort();
+    await running;
+    assert.equal(harness.store.getFeeding(claimed.feedingId), null);
+    assert.deepEqual(harness.store.listPendingOutbox(10, '2099-01-01T00:00:00.000Z'), []);
+  } finally {
+    controller.abort();
+    manualLease.release();
+  }
 });
 
 interface SchedulerHarness {
   readonly store: SqliteLocalStore;
   readonly scheduler: LocalScheduler;
-  readonly delivery: {
-    events: ScheduledFeedingEventRequest[];
-    sawPendingOutbox: boolean;
-  };
+  readonly clock: ReturnType<typeof createDigitalTwin>['clock'];
+  readonly executionLock: ReturnType<typeof createDigitalTwin>['executionLock'];
 }
 
 function schedulerHarness(
@@ -198,7 +275,6 @@ function schedulerHarness(
     now: string;
     schedules: readonly LocalSchedule[];
     maximumLatenessMs: number;
-    deliveryFailure?: Error;
   },
 ): SchedulerHarness {
   const directory = mkdtempSync(join(tmpdir(), 'smart-cat-feeder-scheduler-'));
@@ -242,39 +318,12 @@ function schedulerHarness(
     telemetry,
     maximumExecutionMs: 30_000,
   });
-  const delivery: SchedulerHarness['delivery'] = {
-    events: [],
-    sawPendingOutbox: false,
-  };
-  const backendGateway = {
-    async reportScheduledFeedingEvent(event: ScheduledFeedingEventRequest) {
-      delivery.events.push(event);
-      delivery.sawPendingOutbox = store.listPendingOutbox(
-        10,
-        utcDateTimeSchema.parse('2099-01-01T00:00:00.000Z'),
-      ).some((message) => message.aggregateId === event.feeding_id);
-      if (options.deliveryFailure) throw options.deliveryFailure;
-      return {
-        data: {
-          feeding_id: event.feeding_id,
-          device_id: deviceId,
-          schedule_id: event.schedule_id,
-          source: 'scheduled' as const,
-          status: event.status,
-          actual_grams: event.actual_grams,
-          received_at: utcDateTimeSchema.parse(twin.clock.now().toISOString()),
-        },
-        requestId: 'req-scheduled-event',
-      };
-    },
-    close() {},
-  } as BackendGateway;
   return {
     store,
-    delivery,
+    clock: twin.clock,
+    executionLock: twin.executionLock,
     scheduler: new LocalScheduler({
       store,
-      backendGateway,
       clock: twin.clock,
       idGenerator: twin.idGenerator,
       feedingOrchestrator: orchestrator,

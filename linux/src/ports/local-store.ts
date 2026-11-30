@@ -46,6 +46,8 @@ export interface OutboxMessage extends NewOutboxMessage {
   id: number;
   attemptCount: number;
   lastError: string | null;
+  deliveredAt: UtcDateTime | null;
+  failedAt: UtcDateTime | null;
 }
 
 export type HeartbeatDeliveryState = 'pending' | 'delivered';
@@ -65,6 +67,22 @@ export interface HeartbeatDeliveryReceipt {
   readonly requestId: string | null;
 }
 
+export interface ManualCommand {
+  readonly commandId: CommandId;
+  readonly feedingId: FeedingId;
+  readonly portionGrams: number;
+  readonly createdAt: UtcDateTime;
+  readonly expiresAt: UtcDateTime;
+}
+
+export interface ManualCommandAckIntent extends Pick<ManualCommand, 'commandId' | 'feedingId' | 'expiresAt'> {
+  readonly startedAt: UtcDateTime;
+}
+
+export interface ManualCommandWork extends Pick<ManualCommand, 'commandId' | 'feedingId'> {
+  readonly phase: 'received' | 'ack_intent' | 'acked';
+}
+
 interface FeedingIntentBase {
   readonly feedingId: FeedingId;
   readonly portionGrams: number;
@@ -75,6 +93,10 @@ export interface ManualFeedingIntent extends FeedingIntentBase {
   readonly source: 'manual';
   readonly commandId: CommandId;
   readonly scheduleId: null;
+}
+
+export interface ManualFeedingAttempt extends ManualFeedingIntent {
+  readonly startedAt: UtcDateTime;
 }
 
 export interface ScheduledFeedingIntent extends FeedingIntentBase {
@@ -125,6 +147,15 @@ export interface LocalStore {
   getLastHeartbeat(): StoredHeartbeat | null;
   savePendingHeartbeat(payload: ReportDeviceStateRequest): void;
   markHeartbeatDelivered(receipt: HeartbeatDeliveryReceipt): boolean;
+  getManualCommand(commandId: CommandId): ManualCommand | null;
+  getNextManualCommand(serverNow: UtcDateTime): ManualCommand | null;
+  recordManualCommand(command: ManualCommand): boolean;
+  getNextManualCommandWork(serverNow: UtcDateTime | null): ManualCommandWork | null;
+  getNextPendingManualAck(commandId?: CommandId): ManualCommandAckIntent | null;
+  recordManualAckIntent(commandId: CommandId, startedAt: UtcDateTime): ManualCommandAckIntent | null;
+  resolveManualAck(intent: ManualCommandAckIntent, phase: 'acked' | 'quarantined'): void;
+  recordManualActuationIntent(commandId: CommandId, serverNow: UtcDateTime): ManualFeedingAttempt | null;
+  listInterruptedManualFeedings(): ManualFeedingAttempt[];
   getFeeding(feedingId: FeedingId): StoredLocalFeeding | null;
   recordFeedingIntent(intent: FeedingIntent): boolean;
   markFeedingRunning(feedingId: FeedingId, startedAt: UtcDateTime): boolean;
@@ -134,9 +165,18 @@ export interface LocalStore {
   getScheduleOccurrence(occurrenceKey: string): ScheduleOccurrenceClaim | null;
   claimScheduleOccurrence(claim: ScheduleOccurrenceClaim): boolean;
   enqueueOutbox(message: NewOutboxMessage): number;
-  listPendingOutbox(limit: number, availableAt: UtcDateTime): OutboxMessage[];
+  getOutboxMessage(id: number): OutboxMessage | null;
+  listPendingOutbox(limit: number, availableAt: UtcDateTime, kinds?: readonly OutboxKind[]): OutboxMessage[];
   rescheduleOutbox(id: number, nextAttemptAt: UtcDateTime, lastError: string): boolean;
   markOutboxDelivered(id: number, deliveredAt: UtcDateTime): boolean;
+  markOutboxFailed(id: number, failedAt: UtcDateTime, lastError: string): boolean;
+}
+
+export class ManualCommandConflictError extends Error {
+  constructor(commandId: CommandId) {
+    super(`Manual command ${commandId} has conflicting content or feeding identity`);
+    this.name = 'ManualCommandConflictError';
+  }
 }
 
 export class FeedingIntentConflictError extends Error {
